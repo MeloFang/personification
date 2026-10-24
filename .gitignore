@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 扫描报告与临时产物
+*-报告.txt
+*.receipt.json
+.DS_Store
+Thumbs.db
