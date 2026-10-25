@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-去 AI 味 - 中文文本 AI 写作特征扫描器（启发式）
+去 AI 味 - 中文文本 AI 写作特征扫描器（分层确定性 + 三级门禁）
 
 用法:
   python scan_ai_tone.py 待改.txt
@@ -9,22 +9,42 @@
   cat 待改.txt | python scan_ai_tone.py -
   python scan_ai_tone.py            # 无参数则从 stdin 读
 
-说明:
-  - 纯标准库，无需安装任何依赖。
-  - 匹配「子串命中」，对中文稳健（不依赖分词）。命中多不一定差，要结合语境；
-    但某几类集中命中时，优先处理那几类（和 references/ai-tone-patterns.md 对应）。
-  - 覆盖 20 类：1–12 类为中文场景原生总结，13–20 类（伪对比 / 结论后置 /
-    破折号滥用 / 被动无主语 / 借来的权威 / 后缀式拔高 / 装饰性排版 / AI 自曝）
-    比照 blader/humanizer 的 26 条模式补齐。
-  - 结构性问题（结论埋在最后、标题带 emoji、同主语连环句）脚本扫不准，
-    报告末尾会单独列出，交给「批判轮」人工看。
-  - 这是「扫描辅助」，不是终审。最终判断交给人工 / 改写流程。
+设计（2026-10-25 升级）:
+  本扫描器分两层，全部**确定性**（纯正则/字符串，不调 LLM、不调 API），
+  借 pbakaus/impeccable 的「62 条确定性 detector」思想与 Nutlope/hallmark
+  的「三级门禁」思想重构：
+
+  ① 词汇层（Lexical）：子串命中，对中文稳健（不依赖分词）。20 类原封不动保留。
+  ② 结构层（Structural，本次新增）：句法/结构规则，专门补词汇层扫不准的洞——
+     连续同主语句、段首复述标题、一句多破折号、同构成串、整段无主语的被动、
+     加粗小标题列表、标题带 emoji、开头重复标题、背景铺垫过长、机械三连。
+     这十类以前只能丢给「批判轮」人工看，现在脚本自动扫。
+
+  三级门禁（借 hallmark 的 Floor / Reflex / Finish）:
+    🚫 Floor（绝不放行）：命中即明显 AI 制造 / 硬伤——必须改完再发。
+    ⚠️ Reflex（默认拦截）：常见但可接受，默认拦，记录理由可放行。
+    📝 Finish（仅提示）：只是味道，建议顺手改，不拦。
+
+  评分（加权总分）保留作为二级参考；门禁才是放行判据。
+  这是「扫描辅助」，不是终审。最终判断交给人工 / 改写流程。
 """
 
 import sys
 import argparse
+import re
 
-# 类别 -> 特征子串（用稳健子串，避开「……」这类可变省略号）
+# ───────────────────────── 三层门禁定义 ─────────────────────────
+TIER_FLOOR = "floor"    # 绝不放行
+TIER_REFLEX = "reflex"  # 默认拦，记理由可放行
+TIER_FINISH = "finish"  # 仅提示
+
+TIER_LABEL = {
+    TIER_FLOOR: "🚫 Floor 绝不放行（硬伤/AI 制造痕迹）",
+    TIER_REFLEX: "⚠️ Reflex 默认拦截（记理由可放行）",
+    TIER_FINISH: "📝 Finish 仅提示（味道，建议顺手改）",
+}
+
+# ───────────────────────── ① 词汇层：特征子串 ─────────────────────────
 PATTERNS = {
     "开头模板腔": [
         "的背景下", "的大背景下", "的新起点", "新征程", "新形势下",
@@ -32,7 +52,7 @@ PATTERNS = {
     ],
     "承转套话": [
         "首先", "其次", "最后", "一方面", "另一方面",
-        "不仅", "更", "既要", "又要", "从", "到", "再到",
+        "不仅", "更", "既要", "又要", "再从", "再到", "从……到",
     ],
     "万能过渡": [
         "综上所述", "总而言之", "总的来说", "由此可见", "不难看出",
@@ -77,7 +97,7 @@ PATTERNS = {
         "game changer", "seamless", "win-win", "best practice",
         "low-hanging", "benchmark", "pain point", "value", "empower",
     ],
-    # ── 13–20 类：2026-10-25 比照 blader/humanizer 的 26 条模式补齐 ──
+    # ── 13–20 类：比照 blader/humanizer 的 26 条模式补齐 ──
     "伪对比": [
         "而是", "并不是说", "并非", "有人可能会问", "也许你会觉得",
         "不能只看", "更要看到", "与其说", "不是简单",
@@ -112,8 +132,7 @@ PATTERNS = {
     ],
 }
 
-# 各类权重（用于风险评分，越高越「AI」）
-# 容易误报的（如“而是”“语言模型”）压低权重，只当提示
+# 各类权重（用于风险评分，越高越「AI」）；易误报的压低权重
 WEIGHTS = {
     "开头模板腔": 1, "承转套话": 1, "万能过渡": 1, "高频AI词": 2,
     "形容词滥调": 1, "过度对仗排比": 2, "空话垫词": 2, "确定性伪装": 2,
@@ -122,18 +141,43 @@ WEIGHTS = {
     "借来的权威": 2, "后缀式拔高": 2, "装饰性排版": 1, "AI自曝": 1,
 }
 
-# 结构性问题脚本扫不出来，必须靠「批判轮」人工看
-MANUAL_ONLY = ["结论后置（结论埋在最后/标题下首句复述标题）",
-               "装饰性排版（标题带 emoji、多余分隔线、无理由加粗）",
-               "同主语连环句（连续三四句同一主语开头）"]
+# 词汇层各类归属的门禁（结构层规则自带 tier，不在此表）
+LEXICAL_TIER = {
+    "开头模板腔": TIER_FINISH, "承转套话": TIER_FINISH, "万能过渡": TIER_FINISH,
+    "高频AI词": TIER_REFLEX, "形容词滥调": TIER_FINISH, "过度对仗排比": TIER_REFLEX,
+    "空话垫词": TIER_FINISH, "确定性伪装": TIER_REFLEX, "虚假升华": TIER_REFLEX,
+    "虚假量化": TIER_FINISH, "英文空话残留": TIER_FINISH,
+    "伪对比": TIER_FLOOR, "结论后置": TIER_FINISH, "破折号滥用": TIER_FINISH,
+    "被动无主语": TIER_REFLEX, "借来的权威": TIER_REFLEX,
+    "后缀式拔高": TIER_FLOOR, "装饰性排版": TIER_FINISH, "AI自曝": TIER_FLOOR,
+}
+
+# 结构层规则清单（报告末尾列出，对应 ai-tone-patterns.md 的结构类）
+STRUCTURAL_RULES = [
+    "S1 标题带 emoji / 箭头（Floor）",
+    "S2 文档开头重复标题（Floor）",
+    "S3 段首复述标题（Reflex）",
+    "S4 连续同主语句 ≥3（Reflex）",
+    "S5 一句 ≥2 个破折号（Reflex）",
+    "S6 同构成串 有X有Y有Z / 更X更Y / 可X可Y ≥3（Reflex）",
+    "S7 整段无执行者的被动句（Reflex）",
+    "S8 加粗小标题列表 ≥3（Reflex）",
+    "S9 背景铺垫过长、结论可能后置（Finish）",
+    "S10 机械三连 首先…其次…最后 同段（Reflex）",
+]
+
+# ───────────────────────── 工具函数 ─────────────────────────
+EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2190-\u21FF\u2B00-\u2BFF\uFE0F\u200D]"
+)
+HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+NUM_HEADING_RE = re.compile(r"^[一二三四五六七八九十\d]+[、.．]")
+SENT_SPLIT_RE = re.compile(r"[。！？!?；;\n]")
+BREAK_CHARS = set("的了是在对把被将为了与和给、，。：:；;（）()【】[]\"'—\n\u3000")
 
 
 def _dedupe(items):
-    """同一行同一类别内，区间重叠的命中只留最长的一个。
-
-    例：「充分体现了」会同时命中「充分体现」和「充分体现了」，只算一处，
-    否则评分会因为这些包含关系虚高。
-    """
+    """同一行同一类别内，区间重叠的命中只留最长的一个。"""
     kept = []
     for idx, sub in sorted(items, key=lambda x: (-len(x[1]), x[0])):
         s, e = idx, idx + len(sub)
@@ -143,10 +187,210 @@ def _dedupe(items):
     return kept
 
 
+def _disp_width(s):
+    return sum(2 if ord(c) > 127 else 1 for c in s)
+
+
+def _is_heading(line):
+    s = line.strip()
+    if HEADING_RE.match(line):
+        return True
+    if s.startswith("《") and s.endswith("》"):
+        return True
+    if NUM_HEADING_RE.match(s):
+        return True
+    return False
+
+
+def _heading_text(line):
+    s = line.strip()
+    s = HEADING_RE.sub("", s)
+    s = s.strip("# ").strip()
+    s = re.sub(r"^[一二三四五六七八九十\d]+[、.．]\s*", "", s)
+    return s.strip()
+
+
+def _split_paragraphs(lines):
+    """把文本切成段落（连续非空行归一段；标题单独成块且不作为段落正文）。
+
+    返回 list of (start_line_no, text)，标题行 text=None 标记。
+    """
+    paras = []
+    buf = []
+    buf_start = None
+    for i, line in enumerate(lines, 1):
+        if not line.strip():
+            if buf:
+                paras.append((buf_start, "\n".join(buf)))
+                buf = []
+                buf_start = None
+            continue
+        if _is_heading(line):
+            if buf:
+                paras.append((buf_start, "\n".join(buf)))
+                buf = []
+                buf_start = None
+            paras.append((i, None))  # 标题块
+        else:
+            if not buf:
+                buf_start = i
+            buf.append(line)
+    if buf:
+        paras.append((buf_start, "\n".join(buf)))
+    return paras
+
+
+def _split_sentences(text):
+    """返回句子列表（去空），保留原始顺序。"""
+    parts = SENT_SPLIT_RE.split(text)
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _lead_subject(sent):
+    """取句子开头的 3 字主语前缀（先剥引导子弹头/介词）。
+
+    用固定 3 字前缀而非「到第一个动词为止」，是因为中文无 NLP 时动词边界
+    难判定；3 字前缀对「该项目/嘉兴移动/我们需」这类重复主语足够稳，且误报低。
+    """
+    s = sent.strip()
+    s = re.sub(r"^[\s#\d\.\、\-\*\u2022\u3000]+", "", s)
+    s = re.sub(r"^[在从对为由于给和把被关于根据通过随着对于鉴于]+", "", s)
+    if len(s) >= 3:
+        return s[:3]
+    return None
+
+
+# ───────────────────────── ② 结构层规则 ─────────────────────────
+def _rule_s1_s2(lines):
+    """S1 标题带 emoji/箭头（Floor）；S2 重复标题 / 开头重复标题（Floor）。"""
+    out = []
+    first_heading_text = None
+    seen_heading = False
+    prev_heading = None
+    for i, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        if _is_heading(line):
+            ht = _heading_text(line)
+            if EMOJI_RE.search(line) or re.search(r"[\u2192\u2190\u2191\u2193>]", line):
+                out.append((i, TIER_FLOOR, "S1 标题带 emoji/箭头", line.strip()[:40]))
+            # S2a：连续两个标题文本相同 -> 重复标题
+            if prev_heading and ht and ht == prev_heading:
+                out.append((i, TIER_FLOOR, "S2 重复标题", f"与上一个标题重复「{ht}」"))
+            prev_heading = ht
+            if first_heading_text is None and ht:
+                first_heading_text = ht
+                seen_heading = True
+            continue
+        # S2b：首个标题之后，第一行正文若复述标题 -> Floor
+        if seen_heading and first_heading_text:
+            first_sent = _split_sentences(line)[0] if _split_sentences(line) else ""
+            if first_heading_text and (first_heading_text in line
+                                      or line.strip() == first_heading_text):
+                out.append((i, TIER_FLOOR, "S2 开头重复标题", line.strip()[:40]))
+            seen_heading = False  # 只查紧跟标题的第一行
+    return out
+
+
+def _structural_scan(text):
+    """运行全部结构层规则，返回 findings: list of (line, tier, rule, detail)。"""
+    findings = []
+    lines = text.split("\n")
+    paras = _split_paragraphs(lines)
+
+    # S1 / S2（标题级）
+    findings.extend(_rule_s1_s2(lines))
+
+    # S3 段首复述标题：用标题文本匹配其后首段
+    last_heading_text = None
+    for start, ptext in paras:
+        if ptext is None:
+            # 从原始行取标题文本
+            last_heading_text = _heading_text(lines[start - 1])
+            continue
+        if last_heading_text:
+            first_sent = _split_sentences(ptext)[0] if _split_sentences(ptext) else ""
+            ht = last_heading_text.strip()
+            if ht and len(ht) >= 3 and ht in first_sent:
+                findings.append((start, TIER_REFLEX, "S3 段首复述标题",
+                                 f"标题「{ht}」被首句复述"))
+            last_heading_text = None  # 只查标题后第一段
+
+    # S4 连续同主语句 ≥3（Reflex）
+    for start, ptext in paras:
+        if ptext is None:
+            continue
+        subs = [_lead_subject(s) for s in _split_sentences(ptext)]
+        run_sub = None
+        run_len = 0
+        for s in subs:
+            if s and s == run_sub:
+                run_len += 1
+            else:
+                if run_len >= 3:
+                    findings.append((start, TIER_REFLEX, "S4 连续同主语句≥3",
+                                     f"连续 {run_len} 句同一主语「{run_sub}」开头"))
+                run_sub = s
+                run_len = 1 if s else 0
+        if run_len >= 3:
+            findings.append((start, TIER_REFLEX, "S4 连续同主语句≥3",
+                             f"连续 {run_len} 句同一主语「{run_sub}」开头"))
+
+    # S5 一句 ≥2 破折号（Reflex）；S6 同构成串（Reflex）；S9 背景铺垫过长（Finish）
+    for start, ptext in paras:
+        if ptext is None:
+            continue
+        for sent in _split_sentences(ptext):
+            if sent.count("——") >= 2:
+                findings.append((start, TIER_REFLEX, "S5 一句≥2破折号",
+                                 sent[:36] + ("…" if len(sent) > 36 else "")))
+            for pre in ("有", "更", "可"):
+                hits = re.findall(pre + r"[^、，。：:]{1,4}[、，]", sent)
+                if len(hits) >= 3:
+                    findings.append((start, TIER_REFLEX, "S6 同构成串",
+                                     f"「{pre}」引导的同构 ≥3：{' '.join(hits[:3])}…"))
+        # S9：首句背景腔且段落过长
+        first_sent = _split_sentences(ptext)[0] if _split_sentences(ptext) else ""
+        if len(ptext) > 120 and re.search(
+                r"^(随着|在.{0,8}背景下|近年来|当今|当下|新形势下|站在.{0,8}新起点)",
+                first_sent):
+            findings.append((start, TIER_FINISH, "S9 背景铺垫过长",
+                             "首段背景腔且 >120 字，结论可能后置"))
+
+    # S7 整段无执行者的被动（Reflex）；S8 加粗小标题列表 ≥3（Reflex）
+    # S10 机械三连 首先…其次…最后 同段（Reflex）
+    for start, ptext in paras:
+        if ptext is None:
+            continue
+        passive = len(re.findall(r"被|得到|予以|加以|已得到|正在推进中|被发现", ptext))
+        subject = len(re.findall(
+            r"我们|我|你|他|她|他们|她们|公司|部门|小组|科室|局|委|处|室|组|团队|"
+            r"甲方|乙方|用户|客户|系统|平台|项目|工程师|同事", ptext))
+        if passive >= 1 and subject == 0:
+            findings.append((start, TIER_REFLEX, "S7 整段无主语被动",
+                             f"含 {passive} 处被动/无主结构，全文无执行者"))
+        if len(re.findall(r"\*\*.+?\*\*\s*[:：]", ptext)) >= 3:
+            findings.append((start, TIER_REFLEX, "S8 加粗小标题列表≥3",
+                             "疑似加粗小标题列表堆砌"))
+        if all(k in ptext for k in ("首先", "其次", "最后")):
+            findings.append((start, TIER_REFLEX, "S10 机械三连",
+                             "同段出现 首先…其次…最后 机械三连"))
+
+    return findings
+
+
+# ───────────────────────── 主扫描 ─────────────────────────
 def scan(text):
-    """返回 (hits, counts)。hits: list of (lineno, col, category, phrase)。"""
-    hits = []
+    """返回 (findings, counts, score)。
+
+    findings: list of dict{tier, category, rule, line, detail/phrase}
+    counts:   每类别命中数（词汇层；结构层规则不入 counts，单独计）
+    score:    加权总分
+    """
+    findings = []
     counts = {cat: 0 for cat in PATTERNS}
+    score = 0
+
     lines = text.split("\n")
     for i, line in enumerate(lines, 1):
         low = line.lower()
@@ -157,40 +401,62 @@ def scan(text):
                 while True:
                     idx = line.find(sub, start)
                     if idx == -1:
-                        # 英文词用 lower 容错
                         if sub.lower() == sub and sub not in ("seamless",):
                             idx = low.find(sub.lower(), start)
                             if idx != -1:
-                                idx = line.find(sub, idx)  # 找回原大小写位置
+                                idx = line.find(sub, idx)
                         if idx == -1:
                             break
                     raw[cat].append((idx, sub))
                     start = idx + len(sub)
-        # 同类别内重叠命中只保留最长的一个（如「充分体现」/「充分体现了」不算两处）
         for cat, items in raw.items():
             for idx, sub in _dedupe(items):
-                hits.append((i, idx + 1, cat, sub))
+                findings.append({
+                    "tier": LEXICAL_TIER[cat], "category": cat,
+                    "rule": cat, "line": i, "detail": f"「{sub}」",
+                })
                 counts[cat] += 1
-    return hits, counts
+                score += WEIGHTS[cat]
 
+    # 结构层
+    for ln, tier, rule, detail in _structural_scan(text):
+        findings.append({
+            "tier": tier, "category": rule, "rule": rule,
+            "line": ln, "detail": detail,
+        })
+        score += 2  # 结构命中统一加权 2（确定性高）
 
-def _disp_width(s):
-    """中文按 2 列宽算，用于对齐输出。"""
-    return sum(2 if ord(c) > 127 else 1 for c in s)
+    return findings, counts, score
 
 
 def risk_level(score):
     if score >= 22:
         return "高（AI 味明显，建议整体重写）"
     if score >= 10:
-        return "中（有多处可改，优先处理高频 AI 词/确定性伪装/虚假升华/后缀式拔高）"
+        return "中（有多处可改，优先处理 Floor/Reflex 项）"
     if score >= 1:
         return "低（少量痕迹，挑明显的改即可）"
     return "极低（基本像人写的）"
 
 
+def _gate_verdict(findings):
+    n_floor = sum(1 for f in findings if f["tier"] == TIER_FLOOR)
+    n_reflex = sum(1 for f in findings if f["tier"] == TIER_REFLEX)
+    n_finish = sum(1 for f in findings if f["tier"] == TIER_FINISH)
+    if n_floor > 0:
+        verdict = (f"🚫 绝不放行（Floor {n_floor} 处）：明显 AI 制造痕迹 / 结构硬伤，"
+                   "必须改完再发。")
+    elif n_reflex > 0:
+        verdict = (f"⚠️ 默认拦截（Reflex {n_reflex} 处）：常见但可接受，记录理由可放行。")
+    elif n_finish > 0:
+        verdict = f"📝 仅提示（Finish {n_finish} 处）：只是味道，建议顺手改。"
+    else:
+        verdict = "✅ 基本像人写的。"
+    return verdict, n_floor, n_reflex, n_finish
+
+
 def main():
-    ap = argparse.ArgumentParser(description="中文 AI 味特征扫描器")
+    ap = argparse.ArgumentParser(description="中文 AI 味特征扫描器（分层确定性 + 三级门禁）")
     ap.add_argument("input", nargs="?", default="-",
                     help="待扫文件，缺省或 '-' 表示从 stdin 读")
     ap.add_argument("-o", "--output", help="结果写到的文件，缺省打印到 stdout")
@@ -206,43 +472,57 @@ def main():
             sys.stderr.write(f"[错误] 找不到文件: {args.input}\n")
             sys.exit(1)
 
-    hits, counts = scan(text)
+    findings, counts, score = scan(text)
+    verdict, n_floor, n_reflex, n_finish = _gate_verdict(findings)
 
-    lines_out = []
-    lines_out.append("=" * 56)
-    lines_out.append("中文 AI 味特征扫描报告")
-    lines_out.append("=" * 56)
-    if hits:
-        lines_out.append("\n【逐条命中】")
-        for ln, col, cat, sub in hits:
-            lines_out.append(f"  L{ln:<4} 第{col}列  [{cat}]  「{sub}」")
+    out = []
+    out.append("=" * 60)
+    out.append("中文 AI 味特征扫描报告（分层确定性 + 三级门禁）")
+    out.append("=" * 60)
+
+    # 三级门禁摘要
+    out.append("\n【三级门禁放行判据】")
+    out.append(f"  {verdict}")
+    out.append(f"  Floor={n_floor}  Reflex={n_reflex}  Finish={n_finish}"
+               f"   |  AI 味评分={score} 分（{risk_level(score)}）")
+
+    # 逐条命中（按门禁分组，Floor 最前）
+    if findings:
+        out.append("\n【逐条命中（按门禁分组）】")
+        order = {TIER_FLOOR: 0, TIER_REFLEX: 1, TIER_FINISH: 2}
+        for tier in sorted({f["tier"] for f in findings}, key=lambda t: order[t]):
+            out.append(f"\n  — {TIER_LABEL[tier]} —")
+            for f in [x for x in findings if x["tier"] == tier]:
+                out.append(f"    L{f['line']:<4} [{f['category']}]  {f['detail']}")
     else:
-        lines_out.append("\n未发现已知 AI 味特征子串。")
+        out.append("\n未发现已知 AI 味特征。")
 
-    lines_out.append("\n【分类汇总】")
+    # 词汇层分类汇总
+    out.append("\n【词汇层分类汇总】")
     pad = max(_disp_width(c) for c in PATTERNS) + 2
-    total = 0
     for cat in PATTERNS:
         c = counts[cat]
-        total += c * WEIGHTS[cat]
         if c:
-            lines_out.append("  %s%s %3d 处"
-                             % (cat, " " * (pad - _disp_width(cat)), c))
-    lines_out.append(f"\n【AI 味风险评分】 {total} 分")
-    lines_out.append(f"【风险评级】 {risk_level(total)}")
-    lines_out.append("\n【脚本扫不出的结构性问题 · 批判轮必须人工看】")
-    for m in MANUAL_ONLY:
-        lines_out.append(f"  - {m}")
-    lines_out.append("\n提示：本结果仅为启发式扫描，需结合语境判断；"
-                     "完整改写方法见 SKILL.md 与 references/ai-tone-patterns.md。")
+            out.append("  %s%s %3d 处"
+                       % (cat, " " * (pad - _disp_width(cat)), c))
+    out.append(f"\n【AI 味风险评分】 {score} 分")
+    out.append(f"【风险评级】 {risk_level(score)}")
 
-    out = "\n".join(lines_out) + "\n"
+    # 结构层扫描项说明
+    out.append("\n【结构层已自动扫描（以前只能人工看，现已确定性扫描）】")
+    for r in STRUCTURAL_RULES:
+        out.append(f"  - {r}")
+
+    out.append("\n提示：本结果仅为启发式扫描，需结合语境判断；"
+               "完整改写方法见 SKILL.md 与 references/ai-tone-patterns.md。")
+
+    result = "\n".join(out) + "\n"
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
-            f.write(out)
+            f.write(result)
         print(f"已写出报告: {args.output}")
     else:
-        print(out)
+        print(result)
 
 
 if __name__ == "__main__":
