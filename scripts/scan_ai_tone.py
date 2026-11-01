@@ -15,10 +15,15 @@
   的「三级门禁」思想重构：
 
   ① 词汇层（Lexical）：子串命中，对中文稳健（不依赖分词）。20 类原封不动保留。
-  ② 结构层（Structural，本次新增）：句法/结构规则，专门补词汇层扫不准的洞——
+  ② 结构层（Structural）：句法/结构规则，专门补词汇层扫不准的洞——
      连续同主语句、段首复述标题、一句多破折号、同构成串、整段无主语的被动、
-     加粗小标题列表、标题带 emoji、开头重复标题、背景铺垫过长、机械三连。
-     这十类以前只能丢给「批判轮」人工看，现在脚本自动扫。
+     加粗小标题列表、标题带 emoji、开头重复标题、背景铺垫过长、机械三连、
+     段首零回指评价句（S11，2.1.0 新增）。
+     这十一类以前只能丢给「批判轮」人工看，现在脚本自动扫。
+
+  S11 的依据：629 篇 / 282.6 万字对照语料，段首零回指评论 R=4.4，是全部
+  候选特征里区分力最强的一项。只做提示不拦截，因为"是否真的缺评价对象"
+  需要人看，机器判不准。详见 references/empirical-calibration.md。
 
   三级门禁（借 hallmark 的 Floor / Reflex / Finish）:
     🚫 Floor（绝不放行）：命中即明显 AI 制造 / 硬伤——必须改完再发。
@@ -164,6 +169,7 @@ STRUCTURAL_RULES = [
     "S8 加粗小标题列表 ≥3（Reflex）",
     "S9 背景铺垫过长、结论可能后置（Finish）",
     "S10 机械三连 首先…其次…最后 同段（Reflex）",
+    "S11 段首零回指评价句（Finish，需人工确认）",
 ]
 
 # ───────────────────────── 工具函数 ─────────────────────────
@@ -315,6 +321,29 @@ def _structural_scan(text):
                 findings.append((start, TIER_REFLEX, "S3 段首复述标题",
                                  f"标题「{ht}」被首句复述"))
             last_heading_text = None  # 只查标题后第一段
+
+    # S11 段首零回指评价句（Finish）：段首直接下评价，却没标评价对象
+    # 依据：629 篇 / 282.6 万字对照语料 R=4.4，是全部候选特征里区分力最强的一项
+    # 只提示不拦截——"是否真的缺对象"要人看，机器判不准
+    for start, ptext in paras:
+        if ptext is None:
+            continue
+        ss = _split_sentences(ptext)
+        first_sent = ss[0].strip() if ss else ""
+        if not first_sent or len(first_sent) > 30:
+            continue
+        bare = first_sent.rstrip("。！？!? ")
+        # 只认"纯评价、没带对象"的短句：含逗号的说明后面跟了具体内容，不算零回指
+        if "，" in bare or "," in bare:
+            continue
+        hit = (
+            re.match(r"^(听起来|看上去|看起来|可以说|不得不说|总体来看|总的来说|相比之下)", first_sent)
+            or re.match(r"^(这|那)(是|属于|算是)[^，。]{0,8}[的了。]", first_sent)
+            or re.match(r"^(值得注意|需要指出|应当看到|必须承认)$", bare)
+        )
+        if hit:
+            findings.append((start, TIER_FINISH, "S11 段首零回指评价",
+                             bare[:32] + ("…" if len(bare) > 32 else "") + "（确认有无评价对象）"))
 
     # S4 连续同主语句 ≥3（Reflex）
     for start, ptext in paras:
