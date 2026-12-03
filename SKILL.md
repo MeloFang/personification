@@ -5,6 +5,8 @@ description: 中文改稿技能。用户说「去 AI 味」「写得像人一点
 
 # 把稿子改自然，不替作者改事实
 
+判断依据（为什么这些写法会成串出现、为什么只改词句不够）见 `references/why-ai-tone-happens.md`；词条细节见 `references/ai-tone-patterns.md`。本文件只管怎么执行。
+
 ## 选对任务
 
 - **只审核**：给原句、阅读障碍和建议，不交一篇替写稿。
