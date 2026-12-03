@@ -170,6 +170,12 @@ STRUCTURAL_RULES = [
     "S9 背景铺垫过长、结论可能后置（Finish）",
     "S10 机械三连 首先…其次…最后 同段（Reflex）",
     "S11 段首零回指评价句（Finish，需人工确认）",
+    "S12 名词化空转 完成了对…的优化（Reflex）",
+    "S13 空转冒号引列表（Reflex）",
+    "S14 提示语冒号 一句话总结／核心是（Reflex）",
+    "S15 禁用起手式 说白了／说穿了（Reflex）",
+    "S16 拟人化喻体 像一位智慧的导师（Finish）",
+    "S17 翻译腔五种：当…时／话题壳／句首连接词／这意味着／过长前置定语（Finish）",
 ]
 
 # ───────────────────────── 工具函数 ─────────────────────────
@@ -405,7 +411,83 @@ def _structural_scan(text):
             findings.append((start, TIER_REFLEX, "S10 机械三连",
                              "同段出现 首先…其次…最后 机械三连"))
 
+    # ── S12–S17：2.2.0 新增，对应清单第 22–26 类 ──
+    # 依据 lieflat-less-ai-tone 的实测：空转冒号 9.4×、拟人化喻体 7.3×、提示语冒号 3.8×、起手式 3.2×
+    # 全部按「触发标记可定位」立规则，不做语感判断；命中即提示，最终仍由人确认
+    nominal_re = re.compile(
+        r"(完成了|实现了|进行了|开展了|推进了|加强了|做好了)"
+        r"[^，。；]{1,10}的(优化|提升|调整|改造|建设|管理|落实|推进|升级|完善|布局)")
+    colon_lead_re = re.compile(
+        r"^(一句话总结|一句话概括|核心是|关键在于|原因如下|结论是|本质上|换句话说|"
+        r"简单说|简单来讲|说白了|具体来说)[：:]")
+    banned_open_re = re.compile(r"^(说白了|说穿了|先说结论|直说吧|不夸张地说)[，,：:]")
+    persona_re = re.compile(
+        r"(像|相当于|如同|好比)(一个|一位|一名|个|位)?[^，。；]{0,8}"
+        r"(导师|秘书|助手|顾问|管家|审查员|实习生|教练|军师)")
+    list_item_re = re.compile(r"^\s*([-*+]\s+|\d+[.、)]\s*|[（(][一二三四五六七八九十\d]+[）)])")
+
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        lineno = idx + 1
+
+        # S12 名词化空转（Reflex）：把动作写成「完成了对…的优化」
+        m = nominal_re.search(s)
+        if m:
+            findings.append((lineno, TIER_REFLEX, "S12 名词化空转", m.group(0)[:30]))
+
+        # S13 空转冒号引列表（Reflex）：整行只为宣布「下面有列表」
+        if s.endswith("：") or s.endswith(":"):
+            j = idx + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if (j < len(lines) and list_item_re.match(lines[j])
+                    and len(s) <= 24 and not re.search(r"\d|「|」|\"|'", s)):
+                findings.append((lineno, TIER_REFLEX, "S13 空转冒号引列表", s[:26]))
+
+        # 句级规则：逐句判断，避免只看行首
+        for sent in _split_sentences(s):
+            sent = sent.strip()
+            if not sent:
+                continue
+            if colon_lead_re.match(sent):
+                findings.append((lineno, TIER_REFLEX, "S14 提示语冒号", sent[:30]))
+            if banned_open_re.match(sent):
+                findings.append((lineno, TIER_REFLEX, "S15 禁用起手式",
+                                 banned_open_re.match(sent).group(1)))
+            mp = persona_re.search(sent)
+            if mp:
+                findings.append((lineno, TIER_FINISH, "S16 拟人化喻体", mp.group(0)[:30]))
+            do, hit = _translationese(sent)
+            if hit:
+                findings.append((lineno, TIER_FINISH, "S17 翻译腔·" + do, hit[:30]))
+
     return findings
+
+
+def _translationese(sent):
+    """S17 翻译腔五种句式：只认这五种，其余一律不报。
+
+    返回 (子类型, 命中片段) 或 (None, None)。
+    """
+    when_re = re.compile(r"^当[^，。]{2,30}时[，,]")
+    topic_shell_re = re.compile(r"^(对于|对|就|关于)[^，。]{1,12}(来说|而言|方面)[，,]")
+    conn_open_re = re.compile(r"^(然而|因此|此外|与此同时|换言之|总而言之|综上所述)[，,]")
+    means_re = re.compile(r"^(这意味着|这表明|这说明|也就是说)[，,]?")
+    long_attr_re = re.compile(r"^[^，。]{16,}的[^，。]{2,}")  # 过长前置定语
+
+    if when_re.match(sent):
+        return "当…时", sent[:30]
+    if topic_shell_re.match(sent):
+        return "话题壳", sent[:30]
+    if conn_open_re.match(sent):
+        return "句首连接词", sent[:30]
+    if means_re.match(sent):
+        return "这意味着式复述", sent[:30]
+    if long_attr_re.match(sent):
+        return "过长前置定语", sent[:30]
+    return None, None
 
 
 # ───────────────────────── 主扫描 ─────────────────────────
